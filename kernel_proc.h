@@ -13,7 +13,7 @@
   process access.
 
   @{
-*/ 
+*/
 
 #include "tinyos.h"
 #include "kernel_sched.h"
@@ -29,6 +29,32 @@ typedef enum pid_state_e {
   ALIVE,  /**< @brief The PID is given to a process */
   ZOMBIE  /**< @brief The PID is held by a zombie */
 } pid_state;
+
+/**
+  @brief Process Thread Control Block.
+
+  One PTCB exists for every thread of a process. It outlives the TCB:
+  it is kept after the thread exits, until the thread is joined or the
+  process is cleaned up. This is why the Tid_t of a thread is the address
+  of its PTCB.
+ */
+typedef struct process_thread_control_block {
+  TCB* tcb;               /**< @brief The thread's TCB (NULL after the thread exits) */
+
+  Task task;              /**< @brief The thread's function */
+  int argl;               /**< @brief The thread's argument length */
+  void* args;             /**< @brief The thread's argument pointer */
+
+  int exitval;            /**< @brief The exit value of the thread */
+
+  int exited;             /**< @brief 1 if the thread has exited */
+  int detached;           /**< @brief 1 if the thread is detached */
+  CondVar exit_cv;        /**< @brief Joiners wait here until the thread exits or is detached */
+
+  unsigned int refcount;  /**< @brief Number of threads currently joining this thread */
+
+  rlnode ptcb_list_node;  /**< @brief Intrusive node for @c PCB::ptcb_list */
+} PTCB;
 
 /**
   @brief Process Control Block.
@@ -52,7 +78,7 @@ typedef struct process_control_block {
   rlnode children_node;   /**< @brief Intrusive node for @c children_list */
   rlnode exited_node;     /**< @brief Intrusive node for @c exited_list */
 
-  CondVar child_exit;     /**< @brief Condition variable for @c WaitChild. 
+  CondVar child_exit;     /**< @brief Condition variable for @c WaitChild.
 
                              This condition variable is  broadcast each time a child
                              process terminates. It is used in the implementation of
@@ -60,7 +86,18 @@ typedef struct process_control_block {
 
   FCB* FIDT[MAX_FILEID];  /**< @brief The fileid table of the process */
 
+  rlnode ptcb_list;           /**< @brief List of the PTCBs of this process */
+  unsigned int thread_count;  /**< @brief Number of threads that have not exited yet */
+
+
 } PCB;
+
+
+/**
+  @brief Create a PTCB for thread @c tcb of process @c pcb, and link it
+  to both. Must be called with the kernel lock held.
+*/
+PTCB* acquire_PTCB(PCB* pcb, TCB* tcb, Task task, int argl, void* args);
 
 
 /**
@@ -74,11 +111,11 @@ void initialize_processes();
 /**
   @brief Get the PCB for a PID.
 
-  This function will return a pointer to the PCB of 
+  This function will return a pointer to the PCB of
   the process with a given PID. If the PID does not
   correspond to a process, the function returns @c NULL.
 
-  @param pid the pid of the process 
+  @param pid the pid of the process
   @returns A pointer to the PCB of the process, or NULL.
 */
 PCB* get_pcb(Pid_t pid);
@@ -86,11 +123,11 @@ PCB* get_pcb(Pid_t pid);
 /**
   @brief Get the PID of a PCB.
 
-  This function will return the PID of the process 
+  This function will return the PID of the process
   whose PCB is pointed at by @c pcb. If the pcb does not
   correspond to a process, the function returns @c NOPROC.
 
-  @param pcb the pcb of the process 
+  @param pcb the pcb of the process
   @returns the PID of the process, or NOPROC.
 */
 Pid_t get_pid(PCB* pcb);

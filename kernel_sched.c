@@ -13,7 +13,7 @@
 
 
 /********************************************
-	
+
 	Core table and CCB-related declarations.
 
  *********************************************/
@@ -22,14 +22,14 @@
 CCB cctx[MAX_CORES];
 
 
-/* 
-	The current core's CCB. This must only be used in a 
+/*
+	The current core's CCB. This must only be used in a
 	non-preemtpive context.
  */
 #define CURCORE (cctx[cpu_core_id])
 
-/* 
-	The current thread. This is a pointer to the TCB of the thread 
+/*
+	The current thread. This is a pointer to the TCB of the thread
 	currently executing on this core.
 
 	This must only be used in non-preemptive context.
@@ -158,10 +158,15 @@ TCB* spawn_thread(PCB* pcb, void (*func)())
 	/* Set the owner */
 	tcb->owner_pcb = pcb;
 
+	tcb->ptcb = NULL;
+
 	/* Initialize the other attributes */
 	tcb->type = NORMAL_THREAD;
 	tcb->state = INIT;
 	tcb->phase = CTX_CLEAN;
+
+	tcb->priority = MLFQ_INITIAL_PRIORITY; /* MLFQ: new threads start in the middle queue */
+
 	tcb->thread_func = func;
 	tcb->wakeup_time = NO_TIMEOUT;
 	rlnode_init(&tcb->sched_node, tcb); /* Intrusive list node */
@@ -225,9 +230,11 @@ void release_TCB(TCB* tcb)
   Both of these structures are protected by @c sched_spinlock.
 */
 
-rlnode SCHED; /* The scheduler queue */
+rlnode SCHED[MLFQ_LEVELS]; /* The scheduler queues, one per priority (MLFQ_MAX_PRIORITY = highest) */
 rlnode TIMEOUT_LIST; /* The list of threads with a timeout */
 Mutex sched_spinlock = MUTEX_INIT; /* spinlock for scheduler queue */
+
+static unsigned int yield_count = 0; /* MLFQ: yields since the last priority boost */
 
 /* Interrupt handler for ALARM */
 void yield_handler() { yield(SCHED_QUANTUM); }
@@ -267,8 +274,10 @@ static void sched_register_timeout(TCB* tcb, TimerDuration timeout)
 */
 static void sched_queue_add(TCB* tcb)
 {
-	/* Insert at the end of the scheduling list */
-	rlist_push_back(&SCHED, &tcb->sched_node);
+    assert(tcb->priority >= 0 && tcb->priority < MLFQ_LEVELS);
+
+	/* Insert at the end of the queue of the thread's priority */
+	rlist_push_back(&SCHED[tcb->priority], &tcb->sched_node);
 
 	/* Restart possibly halted cores */
 	cpu_core_restart_one();
@@ -326,10 +335,16 @@ static void sched_wakeup_expired_timeouts()
 */
 static TCB* sched_queue_select(TCB* current)
 {
-	/* Get the head of the SCHED list */
-	rlnode* sel = rlist_pop_front(&SCHED);
-
-	TCB* next_thread = sel->tcb; /* When the list is empty, this is NULL */
+   	/* Get the head of the highest-priority non-empty queue */
+	TCB* next_thread = NULL;
+	for (int i = MLFQ_MAX_PRIORITY; i >= 0; i--) {
+		if (!is_rlist_empty(&SCHED[i])) {
+		    /* Get the head of the SCHED list */
+			rlnode* sel = rlist_pop_front(&SCHED[i]);
+			next_thread = sel->tcb;
+			break;
+		}
+	}
 
 	if (next_thread == NULL)
 		next_thread = (current->state == READY) ? current : &CURCORE.idle_thread;
@@ -401,6 +416,49 @@ void sleep_releasing(Thread_state state, Mutex* mx, enum SCHED_CAUSE cause,
 		preempt_on;
 }
 
+/*
+	MLFQ: adjust the priority of the current thread, based on
+	why it gave up the CPU.
+
+	*** MUST BE CALLED WITH sched_spinlock HELD ***
+*/
+static void update_priority(TCB* tcb, enum SCHED_CAUSE cause)
+{
+    if (cause == SCHED_QUANTUM) {
+        /* used its whole quantum: CPU-bound, demote */
+        if (tcb->priority > 0)
+            tcb->priority--;
+    }
+    else if (cause == SCHED_IO) {
+        /* gave up the CPU to wait for I/O: interactive, promote */
+        if (tcb->priority < MLFQ_MAX_PRIORITY)
+            tcb->priority++;
+    }
+    else if (cause == SCHED_MUTEX && tcb->last_cause == SCHED_MUTEX) {
+        /* spinning on a mutex twice in a row: demote, so that the (maybe lower priority) holder gets to run */
+        if (tcb->priority > 0)
+            tcb->priority--;
+    }
+}
+
+/*
+	MLFQ priority boost (against starvation): move every ready thread
+	one queue up, going from the top queue down so that each thread
+	moves exactly one level.
+
+	*** MUST BE CALLED WITH sched_spinlock HELD ***
+*/
+static void priority_boost(void)
+{
+	for (int i = MLFQ_MAX_PRIORITY - 1; i >= 0; i--) {
+		while (!is_rlist_empty(&SCHED[i])) {
+			rlnode* node = rlist_pop_front(&SCHED[i]);
+			node->tcb->priority = i + 1;
+			rlist_push_back(&SCHED[i + 1], node);
+		}
+	}
+}
+
 /* This function is the entry point to the scheduler's context switching */
 
 void yield(enum SCHED_CAUSE cause)
@@ -423,6 +481,16 @@ void yield(enum SCHED_CAUSE cause)
 	current->rts = remaining;
 	current->last_cause = current->curr_cause;
 	current->curr_cause = cause;
+
+	/* MLFQ: new priority for the current thread */
+	if (current->type != IDLE_THREAD)
+		update_priority(current, cause);
+
+	/* MLFQ: every MLFQ_BOOST_INTERVAL yields, boost everyone */
+	if (++yield_count >= MLFQ_BOOST_INTERVAL) {
+		yield_count = 0;
+		priority_boost();
+	}
 
 	/* Wake up threads whose sleep timeout has expired */
 	sched_wakeup_expired_timeouts();
@@ -521,7 +589,9 @@ static void idle_thread()
  */
 void initialize_scheduler()
 {
-	rlnode_init(&SCHED, NULL);
+    for (int i = 0; i < MLFQ_LEVELS; i++)
+		rlnode_init(&SCHED[i], NULL);
+
 	rlnode_init(&TIMEOUT_LIST, NULL);
 }
 
@@ -535,6 +605,7 @@ void run_scheduler()
 	curcore->current_thread = &curcore->idle_thread;
 
 	curcore->idle_thread.owner_pcb = get_pcb(0);
+	curcore->idle_thread.ptcb = NULL; // addition
 	curcore->idle_thread.type = IDLE_THREAD;
 	curcore->idle_thread.state = RUNNING;
 	curcore->idle_thread.phase = CTX_DIRTY;
@@ -546,6 +617,8 @@ void run_scheduler()
 
 	curcore->idle_thread.curr_cause = SCHED_IDLE;
 	curcore->idle_thread.last_cause = SCHED_IDLE;
+
+	curcore->idle_thread.priority = 0; /* never queued */
 
 	/* Initialize interrupt handler */
 	cpu_interrupt_handler(ALARM, yield_handler);
