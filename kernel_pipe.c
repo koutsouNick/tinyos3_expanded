@@ -21,6 +21,24 @@ static file_ops writer_file_ops = {
 };
 
 
+
+pipe_cb* create_pipe(FCB* reader, FCB* writer)
+{
+	pipe_cb* p = (pipe_cb*) xmalloc(sizeof(pipe_cb));
+
+	p->reader = reader;
+	p->writer = writer;
+	p->has_space = COND_INIT;
+	p->has_data = COND_INIT;
+	p->w_position = 0;
+	p->r_position = 0;
+	p->word_count = 0;
+
+	return p;
+}
+
+
+
 int sys_Pipe(pipe_t* pipe)
 {
 	Fid_t fid[2];
@@ -30,15 +48,7 @@ int sys_Pipe(pipe_t* pipe)
 	if (!FCB_reserve(2, fid, fcb))
 		return -1;
 
-	pipe_cb* p = (pipe_cb*) xmalloc(sizeof(pipe_cb));
-
-	p->reader = fcb[0];
-	p->writer = fcb[1];
-	p->has_space = COND_INIT;
-	p->has_data = COND_INIT;
-	p->w_position = 0;
-	p->r_position = 0;
-	p->word_count = 0;
+	pipe_cb* p = create_pipe(fcb[0], fcb[1]);
 
 	/* Both FCBs share the same pipe, with different operations */
 	fcb[0]->streamobj = p;

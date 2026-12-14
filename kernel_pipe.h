@@ -33,6 +33,14 @@ typedef struct pipe_control_block {
 	char BUFFER[PIPE_BUFFER_SIZE];  /**< @brief The circular byte buffer */
 } pipe_cb;
 
+/**
+	@brief Allocate and initialize a pipe whose ends are the given FCBs.
+
+	Used by @c sys_Pipe and by sockets. The FCB pointers only mark each end
+	as open (non-NULL); the pipe does not set up the FCBs themselves.
+*/
+pipe_cb* create_pipe(FCB* reader, FCB* writer);
+
 int pipe_write(void* pipecb_t, const char* buf, unsigned int n);
 int pipe_read(void* pipecb_t, char* buf, unsigned int n);
 int pipe_writer_close(void* _pipecb);
