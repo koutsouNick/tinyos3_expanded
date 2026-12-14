@@ -310,7 +310,90 @@ void sys_Exit(int exitval) {
 
 
 
+/*
+ *
+ * The process information stream (OpenInfo)
+ *
+ */
+
+/* The stream object of an info stream */
+typedef struct procinfo_control_block {
+  procinfo info;      /* the record being returned */
+  int pcb_cursor;     /* the next PT entry to look at */
+} procinfo_cb;
+
+
+
+static int procinfo_read(void* _cb, char* buf, unsigned int size)
+{
+  procinfo_cb* cb = (procinfo_cb*) _cb;
+
+  /* Skip free PCBs */
+  while(cb->pcb_cursor < MAX_PROC && PT[cb->pcb_cursor].pstate == FREE)
+    cb->pcb_cursor++;
+
+  /* No more processes: end of data */
+  if(cb->pcb_cursor == MAX_PROC)
+    return 0;
+
+  /* Fill in the record for this PCB */
+  PCB* pcb = &PT[cb->pcb_cursor];
+  procinfo* info = &cb->info;
+
+  info->pid = cb->pcb_cursor;
+  info->ppid = get_pid(pcb->parent);          /* NOPROC if parentless */
+  info->alive = (pcb->pstate == ALIVE);
+  info->thread_count = pcb->thread_count;
+  info->main_task = pcb->main_task;
+  info->argl = pcb->argl;                     /* the real length */
+
+  /* Only the first PROCINFO_MAX_ARGS_SIZE bytes fit. Also, a zombie has no args left */
+  int argl_adjusted = (pcb->args == NULL) ? 0 : pcb->argl;
+  if(argl_adjusted > PROCINFO_MAX_ARGS_SIZE)
+    argl_adjusted = PROCINFO_MAX_ARGS_SIZE;
+  if(argl_adjusted > 0)
+    memcpy(info->args, pcb->args, argl_adjusted);
+
+  cb->pcb_cursor++;
+
+  /* Return one record (or as much of it as fits in buf) */
+  unsigned int infosize = (size < sizeof(procinfo)) ? size : sizeof(procinfo);
+  memcpy(buf, info, infosize);
+  return infosize;
+}
+
+
+
+static int procinfo_close(void* _cb)
+{
+  free(_cb);
+  return 0;
+}
+
+
+
+static file_ops procinfo_file_ops = {
+  .Open = NULL,
+  .Read = procinfo_read,
+  .Write = NULL,
+  .Close = procinfo_close
+};
+
+
+
 Fid_t sys_OpenInfo()
 {
-	return NOFILE;
+  Fid_t fid;
+  FCB* fcb;
+
+  if(!FCB_reserve(1, &fid, &fcb))
+    return NOFILE;
+
+  procinfo_cb* cb = (procinfo_cb*) xmalloc(sizeof(procinfo_cb));
+  cb->pcb_cursor = 0;
+
+  fcb->streamobj = cb;
+  fcb->streamfunc = &procinfo_file_ops;
+
+  return fid;
 }
