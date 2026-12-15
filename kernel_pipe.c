@@ -4,8 +4,12 @@
 #include "kernel_streams.h"
 #include "kernel_cc.h"
 
-/* The read end only reads, the write end only writes.
-   A missing operation (NULL) makes the system call return -1. */
+/*
+	The operations of the two ends of a pipe.
+	- The read end can only Read and Close.
+	- The write end can only Write and Close.
+	- A missing operation (NULL) makes the system call return -1.
+*/
 static file_ops reader_file_ops = {
 	.Open = NULL,
 	.Read = pipe_read,
@@ -19,7 +23,6 @@ static file_ops writer_file_ops = {
 	.Write = pipe_write,
 	.Close = pipe_writer_close
 };
-
 
 
 pipe_cb* create_pipe(FCB* reader, FCB* writer)
@@ -38,13 +41,18 @@ pipe_cb* create_pipe(FCB* reader, FCB* writer)
 }
 
 
-
+/*
+	Create a pipe (for Pipe() in tinyos.h).
+	- Reserves two fids and two FCBs: fid[0] for the read end, fid[1] for the write end.
+	- Both FCBs point to the same pipe control block, with different operations.
+	- Fails only if the process has no free fids.
+*/
 int sys_Pipe(pipe_t* pipe)
 {
 	Fid_t fid[2];
 	FCB* fcb[2];
 
-	/* Two fids and two FCBs: fid[0]/fcb[0] = read end, fid[1]/fcb[1] = write end */
+	/* Nothing to undo if this fails: reserve before allocating the pipe */
 	if (!FCB_reserve(2, fid, fcb))
 		return -1;
 
@@ -61,7 +69,6 @@ int sys_Pipe(pipe_t* pipe)
 
 	return 0;
 }
-
 
 
 int pipe_write(void* pipecb_t, const char* buf, unsigned int n)
@@ -92,7 +99,6 @@ int pipe_write(void* pipecb_t, const char* buf, unsigned int n)
 }
 
 
-
 int pipe_read(void* pipecb_t, char* buf, unsigned int n)
 {
 	pipe_cb* p = (pipe_cb*) pipecb_t;
@@ -121,7 +127,6 @@ int pipe_read(void* pipecb_t, char* buf, unsigned int n)
 }
 
 
-
 int pipe_writer_close(void* _pipecb)
 {
 	pipe_cb* p = (pipe_cb*) _pipecb;
@@ -137,7 +142,6 @@ int pipe_writer_close(void* _pipecb)
 
 	return 0;
 }
-
 
 
 int pipe_reader_close(void* _pipecb)

@@ -316,14 +316,24 @@ void sys_Exit(int exitval) {
  *
  */
 
-/* The stream object of an info stream */
+/*
+	The stream object of an info stream. It contains:
+	- The record being returned to the caller.
+	- A cursor: the next entry of the process table to look at.
+	Each stream has its own cursor, so two streams can be read at the same time.
+*/
 typedef struct procinfo_control_block {
   procinfo info;      /* the record being returned */
   int pcb_cursor;     /* the next PT entry to look at */
 } procinfo_cb;
 
 
-
+/*
+	Read the next record of an info stream.
+	- Skips the free PCBs; alive and zombie processes are both returned.
+	- Returns 0 (end of data) after the last process.
+	- Copies at most size bytes, so it never writes past the caller's buffer.
+*/
 static int procinfo_read(void* _cb, char* buf, unsigned int size)
 {
   procinfo_cb* cb = (procinfo_cb*) _cb;
@@ -339,6 +349,9 @@ static int procinfo_read(void* _cb, char* buf, unsigned int size)
   /* Fill in the record for this PCB */
   PCB* pcb = &PT[cb->pcb_cursor];
   procinfo* info = &cb->info;
+
+  /* Start from a clean record, so nothing is left over from the previous process */
+  memset(info, 0, sizeof(procinfo));
 
   info->pid = cb->pcb_cursor;
   info->ppid = get_pid(pcb->parent);          /* NOPROC if parentless */
@@ -363,7 +376,10 @@ static int procinfo_read(void* _cb, char* buf, unsigned int size)
 }
 
 
-
+/*
+	Close an info stream.
+	- Only the stream object needs freeing as nobody else uses it.
+*/
 static int procinfo_close(void* _cb)
 {
   free(_cb);
@@ -371,7 +387,10 @@ static int procinfo_close(void* _cb)
 }
 
 
-
+/*
+	The operations of an info stream.
+	- It can only be read and closed.
+*/
 static file_ops procinfo_file_ops = {
   .Open = NULL,
   .Read = procinfo_read,
@@ -380,7 +399,11 @@ static file_ops procinfo_file_ops = {
 };
 
 
-
+/*
+	Open a stream of information about the processes (for OpenInfo() in tinyos.h).
+	- The cursor starts at the beginning of the process table.
+	- Fails only if the process has no free fids.
+*/
 Fid_t sys_OpenInfo()
 {
   Fid_t fid;
