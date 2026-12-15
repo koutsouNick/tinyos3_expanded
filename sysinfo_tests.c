@@ -12,14 +12,38 @@ static int info_sleeper(int argl, void* args) { sleep_thread(1); return 0; }
 static int info_quick(int argl, void* args) { return 5; }
 
 
+/*
+	Wait until process pid has become a zombie (exited, but not yet waited for).
+	- Looks at the process list again and again, letting other threads run in between.
+	- Fails the test if it does not happen within 1000 tries.
+*/
+static void wait_until_zombie(Pid_t pid)
+{
+	for (int tries = 0; tries < 1000; tries++) {
+		Fid_t f = OpenInfo();
+		procinfo info;
+		int zombie = 0;
+
+		while (Read(f, (char*) &info, sizeof(info)) == sizeof(info))
+			if (info.pid == pid && !info.alive)
+				zombie = 1;
+		Close(f);
+
+		if (zombie)
+			return;
+		sleep_thread(0);   /* let the child run */
+	}
+	ASSERT(0 && "the child never became a zombie");
+}
+
+
 BOOT_TEST(test_sysinfo_lists_processes,
 	"OpenInfo returns one record per used PCB: init, an alive child and a zombie child")
 {
 	Pid_t alive_child = Exec(info_sleeper, 4, "abcd");
 	Pid_t zombie_child = Exec(info_quick, 0, NULL);
 	ASSERT(alive_child != NOPROC && zombie_child != NOPROC);
-	sleep_thread(0);   /* let info_quick finish (it becomes a zombie: no WaitChild yet) */
-	fibo(25);
+	wait_until_zombie(zombie_child);   /* no WaitChild yet, so it stays a zombie */
 
 	Fid_t f = OpenInfo();
 	ASSERT(f != NOFILE);
@@ -149,6 +173,36 @@ BOOT_TEST(test_sysinfo_streams_are_independent,
 }
 
 
+BOOT_TEST(test_sysinfo_no_leftover_args,
+	"A record's args contain only its own process's arguments, never the previous record's")
+{
+	/* Two neighbours in the process table: a long argument list, then a short one */
+	Pid_t long_args = Exec(info_sleeper, 20, "XXXXXXXXXXXXXXXXXXXX");
+	Pid_t short_args = Exec(info_sleeper, 2, "bb");
+	ASSERT(long_args != NOPROC && short_args != NOPROC);
+
+	Fid_t f = OpenInfo();
+	ASSERT(f != NOFILE);
+
+	procinfo info;
+	int found = 0;
+	while (Read(f, (char*) &info, sizeof(info)) == sizeof(info)) {
+		if (info.pid == short_args) {
+			ASSERT(info.argl == 2 && memcmp(info.args, "bb", 2) == 0);
+			for (int i = 2; i < PROCINFO_MAX_ARGS_SIZE; i++)
+				ASSERT(info.args[i] == 0);      /* nothing left over from long_args */
+			found = 1;
+		}
+	}
+	ASSERT(found);
+	ASSERT(Close(f) == 0);
+
+	WaitChild(long_args, NULL);
+	WaitChild(short_args, NULL);
+	return 0;
+}
+
+
 BOOT_TEST(test_sysinfo_is_read_only_and_respects_size,
 	"Write on an info stream fails, and Read never writes more than the size asked")
 {
@@ -185,6 +239,7 @@ TEST_SUITE(sysinfo_tests,
 	&test_sysinfo_lists_processes,
 	&test_sysinfo_counts_threads,
 	&test_sysinfo_streams_are_independent,
+	&test_sysinfo_no_leftover_args,
 	&test_sysinfo_is_read_only_and_respects_size,
 	&test_sysinfo_fails_on_exhausted_fid,
 	NULL
